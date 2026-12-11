@@ -19,6 +19,8 @@
 
 #if XE_PLATFORM_LINUX
 #include <dlfcn.h>
+#elif XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
 #endif
 
 #include "third_party/onnxruntime/onnxruntime_c_api.h"
@@ -61,6 +63,9 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
     return runtime.api;
   }
   runtime_tried = true;
+#if XE_PLATFORM_LINUX || XE_PLATFORM_WIN32
+  using GetApiBaseFn = const OrtApiBase*(ORT_API_CALL*)();
+  GetApiBaseFn get_api_base = nullptr;
 #if XE_PLATFORM_LINUX
   std::vector<std::string> candidates;
   if (!library_path.empty()) {
@@ -83,8 +88,33 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
         "webcam can't stand in for a Kinect");
     return nullptr;
   }
-  auto get_api_base = reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(
-      dlsym(library, "OrtGetApiBase"));
+  get_api_base =
+      reinterpret_cast<GetApiBaseFn>(dlsym(library, "OrtGetApiBase"));
+#elif XE_PLATFORM_WIN32
+  std::vector<std::filesystem::path> candidates;
+  if (!library_path.empty()) {
+    candidates.push_back(library_path);
+  }
+  candidates.push_back(model_dir / "onnxruntime.dll");
+  candidates.push_back("onnxruntime.dll");
+  HMODULE library = nullptr;
+  for (const std::filesystem::path& candidate : candidates) {
+    library = LoadLibraryW(candidate.c_str());
+    if (library) {
+      XELOGI("Kinect: loaded ONNX Runtime from {}",
+             xe::strip_pii(xe::path_to_utf8(candidate)));
+      break;
+    }
+  }
+  if (!library) {
+    XELOGW(
+        "Kinect: ONNX Runtime (onnxruntime.dll) isn't installed, so a "
+        "webcam can't stand in for a Kinect");
+    return nullptr;
+  }
+  get_api_base = reinterpret_cast<GetApiBaseFn>(
+      GetProcAddress(library, "OrtGetApiBase"));
+#endif
   const OrtApiBase* base = get_api_base ? get_api_base() : nullptr;
   const OrtApi* api = base ? base->GetApi(kOrtApiVersion) : nullptr;
   if (!api) {
