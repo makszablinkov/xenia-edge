@@ -112,8 +112,8 @@ const OrtApi* LoadRuntime(const std::filesystem::path& library_path,
         "webcam can't stand in for a Kinect");
     return nullptr;
   }
-  get_api_base = reinterpret_cast<GetApiBaseFn>(
-      GetProcAddress(library, "OrtGetApiBase"));
+  get_api_base =
+      reinterpret_cast<GetApiBaseFn>(GetProcAddress(library, "OrtGetApiBase"));
 #endif
   const OrtApiBase* base = get_api_base ? get_api_base() : nullptr;
   const OrtApi* api = base ? base->GetApi(kOrtApiVersion) : nullptr;
