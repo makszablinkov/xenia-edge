@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_NUI_POSE_ESTIMATOR_H_
 #define XENIA_KERNEL_NUI_POSE_ESTIMATOR_H_
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -82,25 +83,38 @@ class PoseMask {
   std::vector<uint8_t> values_;
 };
 
-// Finds one person's pose in each frame of a video, with MediaPipe's pose
+// One person found in the last frame Process ran on: their pose, their mask
+// in the picture, and the track they're on. The pointers stay valid until
+// the next Process.
+struct PosePerson {
+  const PoseLandmarks* pose = nullptr;
+  const PoseMask* mask = nullptr;
+  int slot = -1;
+  // Changes when the slot gets a new person, so a player can start afresh.
+  uint32_t id = 0;
+};
+
+// Finds people's poses in each frame of a video, with MediaPipe's pose
 // models converted to ONNX (tools/kinect/convert_pose_models.py), following
-// its pose detection and landmark graphs: a detector finds the person and a
-// rotated square around them, the landmark model reads that square, and the
-// landmarks give the next frame's square, so the detector runs only when the
-// person is lost.
+// its pose detection and landmark graphs: a detector finds the people and a
+// rotated square around each, the landmark model reads each square, and the
+// landmarks give the next frame's square, so the detector runs only while
+// someone is lost, and now and then to notice someone joining.
 class PoseEstimator {
  public:
+  // The most people tracked at once.
+  static constexpr int kMaxPeople = 2;
+
   // Null, having logged why, if the models or ONNX Runtime can't be loaded.
   static std::unique_ptr<PoseEstimator> Create(
       const std::filesystem::path& model_dir,
       const std::filesystem::path& onnx_runtime_path, int threads);
   ~PoseEstimator();
 
-  // An RGB frame, 3 bytes a pixel. False if no one is found.
-  bool Process(const uint8_t* rgb, int width, int height, size_t stride,
-               PoseLandmarks& pose);
-  // The person's mask in the last frame Process found them in.
-  const PoseMask& mask() const { return mask_; }
+  // An RGB frame, 3 bytes a pixel. Fills up to max_people of out, in slot
+  // order, and returns how many were found.
+  size_t Process(const uint8_t* rgb, int width, int height, size_t stride,
+                 PosePerson* out, size_t max_people);
 
  private:
   struct Roi {
@@ -114,20 +128,35 @@ class PoseEstimator {
     int width, height;
     size_t stride;
   };
+  // A person being followed: the square the landmark model reads, until it's
+  // lost for good.
+  struct Track {
+    bool active = false;
+    // Whether roi holds a square to read: set by a detection, cleared when
+    // the landmark model can't read it.
+    bool tracking = false;
+    uint32_t id = 0;
+    Roi roi = {};
+    // The frame count a pose last came out of it.
+    uint64_t last_frame = 0;
+    PoseLandmarks pose;
+    PoseMask mask;
+  };
 
   PoseEstimator() = default;
-  bool Detect(const Frame& frame, Roi& roi);
+  static bool SamePerson(const Roi& a, const Roi& b);
+  bool Detect(const Frame& frame, std::vector<Roi>& rois);
   bool Landmarks(const Frame& frame, const Roi& roi, PoseLandmarks& pose,
-                 Roi& next);
+                 Roi& next, PoseMask& mask);
 
   std::unique_ptr<OnnxModel> detector_;
   std::unique_ptr<OnnxModel> landmarker_;
   std::vector<float> anchors_;  // x, y pairs, 0 to 1.
   std::vector<float> input_;
   std::vector<std::vector<float>> outputs_;
-  bool tracking_ = false;
-  Roi roi_ = {};
-  PoseMask mask_;
+  std::array<Track, kMaxPeople> tracks_;
+  uint64_t frame_count_ = 0;
+  uint64_t last_detect_frame_ = 0;
 };
 
 }  // namespace nui

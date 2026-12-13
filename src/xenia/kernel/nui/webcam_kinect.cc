@@ -698,6 +698,64 @@ class KinectCameraWebcam : public KinectCamera {
     }
   };
 
+  // Everything PlaceBody and its helpers keep for one player: the smoothing,
+  // the scale of MediaPipe's body to the drawn one, and where they rest.
+  struct Player {
+    // The estimator's track they're on, and its id: a new id is a new
+    // person in the slot, and the state below starts afresh.
+    uint32_t track_id = 0;
+    // PlaceBody's.
+    std::vector<OneEuroFilter> landmark_filters =
+        std::vector<OneEuroFilter>(L::kCount * 3, OneEuroFilter(1.5f, 5.0f));
+    std::vector<OneEuroFilter> position_filters =
+        std::vector<OneEuroFilter>(3, OneEuroFilter(0.4f, 4.0f));
+    // Left then right: thigh, shin and foot.
+    std::array<LegBone, 6> leg_bones;
+    // The outline's scale, picture pixels per view pixel.
+    OneEuroFilter outline_scale_filter = OneEuroFilter(1.0f, 0.5f);
+    // The landmarks in the picture, for the outline: pixels, so a beta for
+    // speeds about 200 times the meters a second of landmark_filters'.
+    std::vector<OneEuroFilter> image_filters =
+        std::vector<OneEuroFilter>(L::kCount * 2, OneEuroFilter(1.5f, 0.025f));
+    // How much larger the drawn body is than MediaPipe's, and whether it was
+    // measured from a picture showing all of them.
+    float mediapipe_scale = 0.0f;
+    bool scale_whole_body = false;
+    std::deque<std::pair<double, float>> scale_samples;
+    size_t scale_sample_count = 0;
+    double scale_outliers_since = -1.0;
+    double scale_time = 0.0;
+    // Where they stand at rest (UpdateRest).
+    bool have_rest = false;
+    bool settled = false;
+    double settle_start = 0.0;
+    std::deque<std::pair<double, float>> settle;
+    // TorsoLean's while they stood still since they settled, and what
+    // StraightenPose takes out, easing toward their median.
+    std::deque<float> leans;
+    size_t lean_count = 0;
+    float lean = 0.0f;
+    float lean_target = 0.0f;
+    double lean_time = 0.0;
+    float rest[3] = {};
+    double last_seen = 0.0;
+    // This frame's, once PlaceBody has run.
+    bool placed = false;
+    bool outlined = false;
+    Body body;
+    Placement placement;
+    BodyRenderer::Outline outline;
+  };
+  std::array<Player, PoseEstimator::kMaxPeople> players_;
+
+  // A body as MakeColor sees it.
+  struct ColorBody {
+    const Body* body = nullptr;
+    const Placement* placement = nullptr;
+    const BodyRenderer::Outline* outline = nullptr;
+    const PoseMask* mask = nullptr;
+  };
+
   void ThreadMain() {
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
@@ -731,37 +789,69 @@ class KinectCameraWebcam : public KinectCamera {
       // The view as titles have tilted the (simulated) sensor: they find the
       // floor and frame their players by tilting it.
       renderer_.SetCamera(kCameraHeight, KinectMotor::SimulatedTiltDegrees());
-      PoseLandmarks pose;
-      const bool seen =
-          pose_estimator_->Process(frame.pixels.data(), frame.width,
-                                   frame.height, size_t(frame.width) * 3, pose);
+      PosePerson people[PoseEstimator::kMaxPeople];
+      const size_t person_count = pose_estimator_->Process(
+          frame.pixels.data(), frame.width, frame.height,
+          size_t(frame.width) * 3, people, PoseEstimator::kMaxPeople);
       pose_seconds += std::chrono::duration<double>(clock::now() - now).count();
-      Body body;
-      Placement placement;
-      const bool placed = seen && PlaceBody(pose, frame.width, frame.height,
-                                            time, body, placement);
-      if (!seen) {
-        ResetTracking();
+      // Each person's body, placed from their pose, in the order Render
+      // draws them: the outlined one first, as the outline goes to the first.
+      struct Placed {
+        Player* player;
+        const PosePerson* person;
+      } placed[PoseEstimator::kMaxPeople];
+      size_t placed_count = 0;
+      for (size_t i = 0; i < person_count; ++i) {
+        const PosePerson& detected = people[i];
+        Player& player = players_[detected.slot];
+        if (player.track_id != detected.id) {
+          ResetPlayer(player);
+          player.track_id = detected.id;
+        }
+        player.placed = PlaceBody(player, *detected.pose, frame.width,
+                                  frame.height, time);
+        player.outlined = false;
+        if (player.placed) {
+          if (cvars::kinect_webcam_outline && detected.mask &&
+              detected.mask->valid() &&
+              MakeOutline(player, *detected.pose, time)) {
+            const PoseMask* mask = detected.mask;
+            player.outline.mask = [mask](float x, float y) {
+              return mask->At(x, y);
+            };
+            player.outlined = true;
+          } else {
+            player.outline_scale_filter.Reset();
+          }
+          placed[placed_count++] = {&player, &detected};
+        }
       }
-      found += seen;
-      if (placed) {
+      for (size_t i = 0; i < placed_count; ++i) {
+        if (placed[i].player->outlined) {
+          std::swap(placed[0], placed[i]);
+          break;
+        }
+      }
+      found += person_count != 0;
+      if (placed_count) {
         // The hands' heights the title is shown, to time its skeletons by.
-        LogKinectTiming("hand_left", body[BodyJoint::kHandLeft].y);
-        LogKinectTiming("hand_right", body[BodyJoint::kHandRight].y);
+        LogKinectTiming(
+            "hand_left",
+            placed[0].player->body[BodyJoint::kHandLeft].y);
+        LogKinectTiming(
+            "hand_right",
+            placed[0].player->body[BodyJoint::kHandRight].y);
       }
-      BodyRenderer::Outline outline;
-      const PoseMask& mask = pose_estimator_->mask();
-      const bool outlined = placed && cvars::kinect_webcam_outline &&
-                            mask.valid() &&
-                            MakeOutline(pose, body, placement, time, outline);
-      if (outlined) {
-        outline.mask = [&mask](float x, float y) { return mask.At(x, y); };
-      } else {
-        outline_scale_filter_.Reset();
+      Body bodies[PoseEstimator::kMaxPeople];
+      for (size_t i = 0; i < placed_count; ++i) {
+        bodies[i] = placed[i].player->body;
       }
-      renderer_.Render(&body, placed ? 1 : 0,
-                       float(cvars::kinect_webcam_player_height), raw.data(),
-                       outlined ? &outline : nullptr);
+      renderer_.Render(
+          bodies, placed_count, float(cvars::kinect_webcam_player_height),
+          raw.data(),
+          placed_count && placed[0].player->outlined
+              ? &placed[0].player->outline
+              : nullptr);
       if (cvars::kinect_mirror) {
         for (int y = 0; y < kHeight; ++y) {
           std::reverse(raw.begin() + y * kWidth,
@@ -772,15 +862,22 @@ class KinectCameraWebcam : public KinectCamera {
       const uint32_t timestamp = uint32_t(time * 1000.0);
       depth_callback_(depth.data(), depth.size(), timestamp);
       if (color_callback_) {
-        MakeColor(frame, placed ? &body : nullptr, placement,
-                  outlined ? &outline : nullptr, outlined ? &mask : nullptr,
-                  color.data());
+        ColorBody color_bodies[PoseEstimator::kMaxPeople];
+        for (size_t i = 0; i < placed_count; ++i) {
+          const Player* player = placed[i].player;
+          color_bodies[i] = {&player->body, &player->placement,
+                             player->outlined ? &player->outline : nullptr,
+                             placed[i].person->mask};
+        }
+        MakeColor(frame, color_bodies, placed_count, color.data());
         color_callback_(color.data(), color.size(), timestamp);
       }
       ++frames;
       if (KinectView::Get().shown()) {
-        PublishView(frame, seen ? &pose : nullptr,
-                    placed ? &placement : nullptr, time,
+        PublishView(frame,
+                    placed_count ? placed[0].person->pose : nullptr,
+                    placed_count ? &placed[0].player->placement : nullptr,
+                    placed_count ? placed[0].player : nullptr, time,
                     std::chrono::duration<double>(clock::now() - now).count());
       }
       if (cvars::log_kinect && now - report > std::chrono::seconds(10)) {
@@ -812,8 +909,8 @@ class KinectCameraWebcam : public KinectCamera {
 
   // For the Kinect view: the picture, what was found in it, and how fast.
   void PublishView(const RgbFrame& frame, const PoseLandmarks* pose,
-                   const Placement* placement, double time,
-                   double pose_seconds) {
+                   const Placement* placement, const Player* player,
+                   double time, double pose_seconds) {
     const float dt = float(time - view_time_);
     view_time_ = time;
     if (dt > 0.0f && dt < 1.0f) {
@@ -825,7 +922,7 @@ class KinectCameraWebcam : public KinectCamera {
     webcam.frames_per_second = view_fps_;
     webcam.pose_ms = view_pose_ms_;
     webcam.seen = pose && placement;
-    webcam.settled = settled_;
+    webcam.settled = player && player->settled;
     webcam.tilt_degrees = KinectMotor::SimulatedTiltDegrees();
     if (webcam.seen) {
       webcam.legs_seen = placement->legs_seen;
@@ -841,24 +938,42 @@ class KinectCameraWebcam : public KinectCamera {
                                     frame.height, webcam);
   }
 
-  void ResetTracking() {
-    for (OneEuroFilter& filter : landmark_filters_) {
+  // Forgets everything kept for the player: the smoothing, the scale of
+  // MediaPipe's body, and where they rest. The track they're on stays.
+  void ResetPlayer(Player& player) {
+    for (OneEuroFilter& filter : player.landmark_filters) {
       filter.Reset();
     }
-    for (OneEuroFilter& filter : position_filters_) {
+    for (OneEuroFilter& filter : player.position_filters) {
       filter.Reset();
     }
-    for (LegBone& bone : leg_bones_) {
-      bone = LegBone();
-    }
-    outline_scale_filter_.Reset();
-    for (OneEuroFilter& filter : image_filters_) {
+    player.leg_bones.fill(LegBone());
+    player.outline_scale_filter.Reset();
+    for (OneEuroFilter& filter : player.image_filters) {
       filter.Reset();
     }
+    player.mediapipe_scale = 0.0f;
+    player.scale_whole_body = false;
+    player.scale_samples.clear();
+    player.scale_sample_count = 0;
+    player.scale_outliers_since = -1.0;
+    player.have_rest = false;
+    player.settled = false;
+    player.settle_start = 0.0;
+    player.settle.clear();
+    player.leans.clear();
+    player.lean_count = 0;
+    player.lean = 0.0f;
+    player.lean_target = 0.0f;
+    player.lean_time = 0.0;
+    player.rest[0] = player.rest[1] = player.rest[2] = 0.0f;
+    player.last_seen = 0.0;
+    player.placed = false;
+    player.outlined = false;
   }
 
   // Streams from the webcam ChooseWebcam chose instead. A webcam can only be
-  // opened once, so the one streaming is closed first. The player settles
+  // opened once, so the one streaming is closed first. The players settle
   // afresh in front of the new one.
   void SwitchWebcam() {
     webcam_generation_ = webcam_choice().generation;
@@ -867,14 +982,10 @@ class KinectCameraWebcam : public KinectCamera {
     if (source->Initialize()) {
       source_ = std::move(source);
     }
-    ResetTracking();
-    have_rest_ = false;
-    // Someone else may be in front of it.
-    mediapipe_scale_ = 0.0f;
-    scale_whole_body_ = false;
-    scale_samples_.clear();
-    scale_sample_count_ = 0;
-    scale_outliers_since_ = -1.0;
+    for (Player& player : players_) {
+      ResetPlayer(player);
+      player.track_id = 0;
+    }
   }
 
   // The hip center's position from the webcam, by least squares over the
@@ -985,8 +1096,10 @@ class KinectCameraWebcam : public KinectCamera {
     std::swap(frame, turned_);
   }
 
-  bool PlaceBody(const PoseLandmarks& raw_pose, int width, int height,
-                 double time, Body& body, Placement& placement) {
+  bool PlaceBody(Player& player, const PoseLandmarks& raw_pose, int width,
+                 int height, double time) {
+    Body& body = player.body;
+    Placement& placement = player.placement;
     const float focal = WebcamFocal(width, height);
     float t[3];
     if (!SolvePosition(raw_pose, width, height, focal, t)) {
@@ -996,14 +1109,14 @@ class KinectCameraWebcam : public KinectCamera {
     for (int i = 0; i < L::kCount; ++i) {
       for (int k = 0; k < 3; ++k) {
         pose.world[i][k] =
-            landmark_filters_[i * 3 + k].Filter(pose.world[i][k], time);
+            player.landmark_filters[i * 3 + k].Filter(pose.world[i][k], time);
       }
     }
     for (int k = 0; k < 3; ++k) {
-      t[k] = position_filters_[k].Filter(t[k], time);
+      t[k] = player.position_filters[k].Filter(t[k], time);
     }
     const float lean = TorsoLean(pose);
-    StraightenPose(pose, time);
+    StraightenPose(player, pose, time);
     // In the room's axes (y up), from MediaPipe's origin between the hips.
     auto world = [&](int i) {
       return Vec3(pose.world[i][0], -pose.world[i][1], pose.world[i][2]);
@@ -1037,57 +1150,57 @@ class KinectCameraWebcam : public KinectCamera {
                             visible(L::kAnkleRight) &&
                             pose.image[L::kAnkleLeft][1] < height &&
                             pose.image[L::kAnkleRight][1] < height;
-    if (whole_body && !scale_whole_body_) {
-      scale_whole_body_ = true;
-      scale_samples_.clear();
-      scale_sample_count_ = 0;
+    if (whole_body && !player.scale_whole_body) {
+      player.scale_whole_body = true;
+      player.scale_samples.clear();
+      player.scale_sample_count = 0;
     }
-    bool take_scale = whole_body || !scale_whole_body_;
+    bool take_scale = whole_body || !player.scale_whole_body;
     // After those, one far from the scale found is taken for MediaPipe
     // losing track of them, unless only such keep coming for
     // kScaleRestartSeconds, when it's found afresh.
-    if (take_scale && scale_sample_count_ > kScaleSnapSamples &&
-        std::abs(measured_scale / mediapipe_scale_ - 1.0f) > kScaleOutlier) {
+    if (take_scale && player.scale_sample_count > kScaleSnapSamples &&
+        std::abs(measured_scale / player.mediapipe_scale - 1.0f) > kScaleOutlier) {
       take_scale = false;
-      if (scale_outliers_since_ < 0.0) {
-        scale_outliers_since_ = time;
-      } else if (time - scale_outliers_since_ > kScaleRestartSeconds) {
-        scale_samples_.clear();
-        scale_sample_count_ = 0;
+      if (player.scale_outliers_since < 0.0) {
+        player.scale_outliers_since = time;
+      } else if (time - player.scale_outliers_since > kScaleRestartSeconds) {
+        player.scale_samples.clear();
+        player.scale_sample_count = 0;
         take_scale = true;
       }
     }
     if (take_scale) {
-      scale_outliers_since_ = -1.0;
-      scale_samples_.push_back({time, measured_scale});
-      ++scale_sample_count_;
+      player.scale_outliers_since = -1.0;
+      player.scale_samples.push_back({time, measured_scale});
+      ++player.scale_sample_count;
     }
-    while (!scale_samples_.empty() &&
-           scale_samples_.front().first < time - kScaleSampleSeconds) {
-      scale_samples_.pop_front();
+    while (!player.scale_samples.empty() &&
+           player.scale_samples.front().first < time - kScaleSampleSeconds) {
+      player.scale_samples.pop_front();
     }
-    if (!scale_samples_.empty()) {
+    if (!player.scale_samples.empty()) {
       std::vector<float> values;
-      for (const auto& [when, value] : scale_samples_) {
+      for (const auto& [when, value] : player.scale_samples) {
         values.push_back(value);
       }
       std::nth_element(values.begin(), values.begin() + values.size() / 2,
                        values.end());
       const float median = values[values.size() / 2];
-      if (mediapipe_scale_ <= 0.0f ||
-          scale_sample_count_ <= kScaleSnapSamples) {
-        mediapipe_scale_ = median;
+      if (player.mediapipe_scale <= 0.0f ||
+          player.scale_sample_count <= kScaleSnapSamples) {
+        player.mediapipe_scale = median;
       } else {
-        mediapipe_scale_ +=
-            (median - mediapipe_scale_) *
-            (1.0f - std::exp(-float(std::clamp(time - scale_time_, 0.0, 1.0)) /
+        player.mediapipe_scale +=
+            (median - player.mediapipe_scale) *
+            (1.0f - std::exp(-float(std::clamp(time - player.scale_time, 0.0, 1.0)) /
                              kScaleFollowSeconds));
       }
-    } else if (mediapipe_scale_ <= 0.0f) {
-      mediapipe_scale_ = measured_scale;
+    } else if (player.mediapipe_scale <= 0.0f) {
+      player.mediapipe_scale = measured_scale;
     }
-    scale_time_ = time;
-    const float mediapipe_scale = mediapipe_scale_;
+    player.scale_time = time;
+    const float mediapipe_scale = player.mediapipe_scale;
     if (!hips_seen) {
       // Out of view, as they are close to the webcam, the hips MediaPipe
       // guesses are too high, shortening the body: a torso of the usual
@@ -1207,7 +1320,7 @@ class KinectCameraWebcam : public KinectCamera {
       const int landmarks[4] = {mp_hip, mp_knee, mp_ankle, mp_foot};
       bool parent_following = hips_seen;
       for (int b = 0; b < 3; ++b) {
-        LegBone& leg_bone = leg_bones_[side * 3 + b];
+        LegBone& leg_bone = player.leg_bones[side * 3 + b];
         const int end = landmarks[b + 1];
         leg_bone.Update(parent_following && joint_shown(end),
                         !parent_following || joint_hidden(end), time);
@@ -1225,7 +1338,7 @@ class KinectCameraWebcam : public KinectCamera {
         body[joints[b + 1]] = body[joints[b]] + d * (lengths[b] * s);
         shown[size_t(joints[b + 1])] = w >= 1.0f && shown[size_t(joints[b])];
       }
-      legs_seen = legs_seen && leg_bones_[side * 3 + 1].weight >= 1.0f;
+      legs_seen = legs_seen && player.leg_bones[side * 3 + 1].weight >= 1.0f;
     }
     // Resting on whatever of the body is lowest, less the flesh under that
     // joint, with a little room so the floor and the body stay apart: the
@@ -1248,7 +1361,7 @@ class KinectCameraWebcam : public KinectCamera {
     // jumping: the webcam's height for them, at the drawn body's scale, less
     // the pose's. Rising from the floor or a crouch moves both alike.
     const float lift = t[1] * mediapipe_scale - hip_height;
-    UpdateRest(t, lift, lean, time);
+    UpdateRest(player, t, lift, lean, time);
     // As far from the Kinect as from the webcam, pushed back by however much
     // nearer than the play distance they settled, so moved from there by
     // their steps; sideways as they are; and rising above where the pose
@@ -1256,10 +1369,10 @@ class KinectCameraWebcam : public KinectCamera {
     // body, so their distance is scaled up as it is.
     const Vec3 root(
         (t[0] + hips.x) * mediapipe_scale,
-        hip_height + std::max(0.0f, lift - rest_[1]),
+        hip_height + std::max(0.0f, lift - player.rest[1]),
         std::clamp(t[2] * mediapipe_scale +
                        std::max(0.0f, float(cvars::kinect_webcam_distance) -
-                                          rest_[2] * mediapipe_scale),
+                                          player.rest[2] * mediapipe_scale),
                    kMinDistance, kMaxDistance));
     for (Vec3& joint : body.joints) {
       joint = joint + root;
@@ -1299,13 +1412,13 @@ class KinectCameraWebcam : public KinectCamera {
 
   // Turns the pose about the webcam's x axis to take out the lean the player
   // settled with (kLeanFollowSeconds).
-  void StraightenPose(PoseLandmarks& pose, double time) {
-    lean_ += (lean_target_ - lean_) *
-             (1.0f - std::exp(-float(std::clamp(time - lean_time_, 0.0, 1.0)) /
+  void StraightenPose(Player& player, PoseLandmarks& pose, double time) {
+    player.lean += (player.lean_target - player.lean) *
+             (1.0f - std::exp(-float(std::clamp(time - player.lean_time, 0.0, 1.0)) /
                               kLeanFollowSeconds));
-    lean_time_ = time;
-    const float c = std::cos(lean_);
-    const float s = std::sin(lean_);
+    player.lean_time = time;
+    const float c = std::cos(player.lean);
+    const float s = std::sin(player.lean);
     for (float* world : pose.world) {
       const float y = world[1];
       const float z = world[2];
@@ -1317,45 +1430,46 @@ class KinectCameraWebcam : public KinectCamera {
   // Where the player rests: their distance from the webcam, how high the
   // webcam sees their hips over where their pose puts them (lift), and the
   // lean MediaPipe gives their torso while they stand still (TorsoLean).
-  void UpdateRest(const float t[3], float lift, float lean, double time) {
-    const double since_seen = time - last_seen_;
-    last_seen_ = time;
+  void UpdateRest(Player& player, const float t[3], float lift, float lean,
+                  double time) {
+    const double since_seen = time - player.last_seen;
+    player.last_seen = time;
     if (t[2] < kAtWebcamDistance) {
       // At the webcam, which may be aimed or placed afresh, so where they
       // stood before means nothing now. Until they're back and settled,
       // they stay at the play distance.
-      have_rest_ = false;
-      settled_ = false;
-      leans_.clear();
-      lean_count_ = 0;
-      std::memcpy(rest_, t, sizeof(rest_));
-      rest_[1] = lift;
+      player.have_rest = false;
+      player.settled = false;
+      player.leans.clear();
+      player.lean_count = 0;
+      std::memcpy(player.rest, t, sizeof(player.rest));
+      player.rest[1] = lift;
       return;
     }
-    if (!have_rest_ || since_seen > kForgetSeconds) {
-      have_rest_ = true;
-      settled_ = false;
-      leans_.clear();
-      lean_count_ = 0;
-      settle_start_ = time;
-      settle_.clear();
-      std::memcpy(rest_, t, sizeof(rest_));
-      rest_[1] = lift;
+    if (!player.have_rest || since_seen > kForgetSeconds) {
+      player.have_rest = true;
+      player.settled = false;
+      player.leans.clear();
+      player.lean_count = 0;
+      player.settle_start = time;
+      player.settle.clear();
+      std::memcpy(player.rest, t, sizeof(player.rest));
+      player.rest[1] = lift;
     } else {
-      rest_[1] += (lift - rest_[1]) *
+      player.rest[1] += (lift - player.rest[1]) *
                   (1.0f - std::exp(-float(since_seen) / kHeightFollowSeconds));
     }
-    settle_.push_back({time, t[2]});
-    while (settle_.front().first < time - kSettleSeconds) {
-      settle_.pop_front();
+    player.settle.push_back({time, t[2]});
+    while (player.settle.front().first < time - kSettleSeconds) {
+      player.settle.pop_front();
     }
     float low = t[2], high = t[2];
-    for (const auto& [when, z] : settle_) {
+    for (const auto& [when, z] : player.settle) {
       low = std::min(low, z);
       high = std::max(high, z);
     }
     const bool still =
-        time - settle_start_ >= kSettleSeconds && high - low <= kSettleRange;
+        time - player.settle_start >= kSettleSeconds && high - low <= kSettleRange;
     auto median = [](std::vector<float>& values) {
       std::nth_element(values.begin(), values.begin() + values.size() / 2,
                        values.end());
@@ -1364,54 +1478,55 @@ class KinectCameraWebcam : public KinectCamera {
     // Standing still rather than walking, when they lean as they go: the
     // lean then is mostly how they stand, whatever they hold a moment.
     if (still && !std::isnan(lean)) {
-      leans_.push_back(lean);
-      if (leans_.size() > kLeanSamples) {
-        leans_.pop_front();
+      player.leans.push_back(lean);
+      if (player.leans.size() > kLeanSamples) {
+        player.leans.pop_front();
       }
-      if (++lean_count_ % kLeanSamplesPerUpdate == 0) {
-        const bool first = lean_count_ == kLeanSamplesPerUpdate;
-        std::vector<float> values(leans_.begin(), leans_.end());
-        lean_target_ = median(values);
+      if (++player.lean_count % kLeanSamplesPerUpdate == 0) {
+        const bool first = player.lean_count == kLeanSamplesPerUpdate;
+        std::vector<float> values(player.leans.begin(), player.leans.end());
+        player.lean_target = median(values);
         if (first && cvars::log_kinect) {
           XELOGI(
               "Kinect: the webcam player's pose is straightened by {:.1f} "
               "degrees",
-              -lean_target_ * 180.0f / kPi);
+              -player.lean_target * 180.0f / kPi);
         }
       }
     }
-    if (settled_) {
+    if (player.settled) {
       return;
     }
     // Until they settle, wherever they are is the play distance.
-    rest_[2] = t[2];
-    if (!still && time - settle_start_ < kMaxSettleSeconds) {
+    player.rest[2] = t[2];
+    if (!still && time - player.settle_start < kMaxSettleSeconds) {
       return;
     }
     std::vector<float> distances;
-    for (const auto& [when, z] : settle_) {
+    for (const auto& [when, z] : player.settle) {
       distances.push_back(z);
     }
-    rest_[2] = median(distances);
-    settled_ = true;
+    player.rest[2] = median(distances);
+    player.settled = true;
     if (cvars::log_kinect) {
-      XELOGI("Kinect: the webcam player settled {:.2f} m from it", rest_[2]);
+      XELOGI("Kinect: the webcam player settled {:.2f} m from it", player.rest[2]);
     }
   }
 
   // The outline of the body drawn: where the webcam's picture shows each
   // joint, and how much larger it shows the player than the view titles
   // see. False if it doesn't show enough of them.
-  bool MakeOutline(const PoseLandmarks& pose, const Body& body,
-                   const Placement& placement, double time,
-                   BodyRenderer::Outline& outline) {
+  bool MakeOutline(Player& player, const PoseLandmarks& pose, double time) {
+    const Body& body = player.body;
+    const Placement& placement = player.placement;
+    BodyRenderer::Outline& outline = player.outline;
     using J = BodyJoint;
     // The landmarks smoothed a little while still, or the outline shivers
     // with them.
     float image[L::kCount][2];
     for (int i = 0; i < L::kCount; ++i) {
       for (int k = 0; k < 2; ++k) {
-        image[i][k] = image_filters_[i * 2 + k].Filter(pose.image[i][k], time);
+        image[i][k] = player.image_filters[i * 2 + k].Filter(pose.image[i][k], time);
       }
     }
     auto& joints = outline.joints;
@@ -1470,40 +1585,62 @@ class KinectCameraWebcam : public KinectCamera {
     if (in_view < 20.0f || picture < 10.0f) {
       return false;
     }
-    outline.scale = outline_scale_filter_.Filter(picture / in_view, time);
+    outline.scale = player.outline_scale_filter.Filter(picture / in_view, time);
     return true;
   }
 
-  // The webcam's picture as the Kinect's color, registered to the depth: the
-  // player's hips where the drawn body's are, at its scale. Bayer GRBG. With
-  // an outline, the body's pixels come from where it found them, and the
-  // room around it, where the picture now shows the player, from where it
-  // last showed the room.
-  void MakeColor(const RgbFrame& frame, const Body* body,
-                 const Placement& placement,
-                 const BodyRenderer::Outline* outline, const PoseMask* mask,
-                 uint8_t* out) {
+  // How a body's view maps to the webcam's picture: where its hips project
+  // in each, and the scale between them.
+  struct ViewTransform {
+    float pv_x, pv_y, pw_x, pw_y, scale;
+  };
+
+  ViewTransform ViewTransformFor(const ColorBody* body,
+                                 const RgbFrame& frame) const {
     const float focal =
-        body ? placement.webcam_focal : WebcamFocal(frame.width, frame.height);
-    float pv_x = BodyRenderer::kCenterX, pv_y = BodyRenderer::kCenterY;
-    float pw_x = frame.width * 0.5f, pw_y = frame.height * 0.5f;
-    float scale = BodyRenderer::kFocalLength / focal;
-    if (body) {
-      const Vec3 hip = renderer_.ToCamera(placement.anchor);
-      pv_x =
-          BodyRenderer::kCenterX + BodyRenderer::kFocalLength * hip.x / hip.z;
-      pv_y =
-          BodyRenderer::kCenterY - BodyRenderer::kFocalLength * hip.y / hip.z;
-      const float* t = placement.t;
-      pw_x = frame.width * 0.5f + focal * t[0] / t[2];
-      pw_y = frame.height * 0.5f - focal * t[1] / t[2];
-      scale = (BodyRenderer::kFocalLength / hip.z) / (focal / t[2]);
+        body && body->body ? body->placement->webcam_focal
+                           : WebcamFocal(frame.width, frame.height);
+    ViewTransform v;
+    v.pv_x = BodyRenderer::kCenterX;
+    v.pv_y = BodyRenderer::kCenterY;
+    v.pw_x = frame.width * 0.5f;
+    v.pw_y = frame.height * 0.5f;
+    v.scale = BodyRenderer::kFocalLength / focal;
+    if (body && body->body) {
+      const Vec3 hip = renderer_.ToCamera(body->placement->anchor);
+      v.pv_x = BodyRenderer::kCenterX +
+               BodyRenderer::kFocalLength * hip.x / hip.z;
+      v.pv_y = BodyRenderer::kCenterY -
+               BodyRenderer::kFocalLength * hip.y / hip.z;
+      const float* t = body->placement->t;
+      v.pw_x = frame.width * 0.5f + focal * t[0] / t[2];
+      v.pw_y = frame.height * 0.5f - focal * t[1] / t[2];
+      v.scale = (BodyRenderer::kFocalLength / hip.z) / (focal / t[2]);
     }
+    return v;
+  }
+
+  // The webcam's picture as the Kinect's color, registered to the depth: the
+  // players' hips where the drawn bodies are, at their scales. Bayer GRBG.
+  // With an outline, the first body's pixels come from where it found them,
+  // and the room around the players, where the picture now shows one, from
+  // where it last showed the room.
+  void MakeColor(const RgbFrame& frame, const ColorBody* bodies, size_t count,
+                 uint8_t* out) {
+    if (count > 1) {
+      MakeColorPlayers(frame, bodies, count, out);
+      return;
+    }
+    const ColorBody* body = count ? &bodies[0] : nullptr;
+    const bool has_body = body && body->body;
+    ViewTransform v = ViewTransformFor(body, frame);
+    float pv_x = v.pv_x, pv_y = v.pv_y, pw_x = v.pw_x, pw_y = v.pw_y;
+    float scale = v.scale;
     const float* source = nullptr;
-    if (body && outline && mask && renderer_.outlined()) {
-      scale = 1.0f / outline->scale;
+    if (has_body && body->outline && body->mask && renderer_.outlined()) {
+      scale = 1.0f / body->outline->scale;
       source = renderer_.source().data();
-      UpdateBackground(frame, *mask);
+      UpdateBackground(frame, bodies, count);
     }
     const bool mirror = cvars::kinect_mirror;
     for (int y = 0; y < kHeight; ++y) {
@@ -1529,16 +1666,94 @@ class KinectCameraWebcam : public KinectCamera {
     }
   }
 
-  // The room as the webcam has seen it around the player lately, and where
-  // it shows them now.
-  void UpdateBackground(const RgbFrame& frame, const PoseMask& mask) {
+  // With several players no one view-to-picture mapping fits them all, as
+  // they stand at different depths: each view pixel goes through the mapping
+  // of the player whose mask it lands on, the first body's outlined pixels
+  // keeping their exact places.
+  void MakeColorPlayers(const RgbFrame& frame, const ColorBody* bodies,
+                        size_t count, uint8_t* out) {
+    ViewTransform views[PoseEstimator::kMaxPeople];
+    for (size_t i = 0; i < count; ++i) {
+      views[i] = ViewTransformFor(&bodies[i], frame);
+    }
+    const float* source = nullptr;
+    if (bodies[0].outline && bodies[0].mask && renderer_.outlined()) {
+      source = renderer_.source().data();
+    }
+    UpdateBackground(frame, bodies, count);
+    const bool mirror = cvars::kinect_mirror;
+    for (int y = 0; y < kHeight; ++y) {
+      for (int x = 0; x < kWidth; ++x) {
+        const int ox = mirror ? kWidth - 1 - x : x;
+        // GRBG: green, red on even rows; blue, green on odd ones.
+        const int channel = (y & 1) ? ((x & 1) ? 1 : 2) : ((x & 1) ? 0 : 1);
+        float sx = 0.0f, ty = 0.0f;
+        const RgbFrame* from = &frame;
+        const float* body_source =
+            source ? &source[(size_t(y) * kWidth + x) * 2] : nullptr;
+        if (body_source && !std::isnan(body_source[0])) {
+          sx = body_source[0];
+          ty = body_source[1];
+        } else {
+          // The player this view pixel shows, by whose mask it lands on.
+          int best = 0;
+          float best_score = -1.0f;
+          for (size_t i = 0; i < count; ++i) {
+            const float cx = (x - views[i].pv_x) / views[i].scale +
+                             views[i].pw_x;
+            const float cy = (y - views[i].pv_y) / views[i].scale +
+                             views[i].pw_y;
+            const float score =
+                bodies[i].mask ? bodies[i].mask->At(cx, cy) : 0.0f;
+            if (score > best_score) {
+              best_score = score;
+              best = int(i);
+              sx = cx;
+              ty = cy;
+            }
+          }
+          if (best_score < 0.5f && ShowsPlayer(sx, ty)) {
+            from = &background_;
+          }
+        }
+        out[y * kWidth + ox] = Sample(*from, sx, ty, channel);
+      }
+    }
+  }
+
+  // The room as the webcam has seen it around the players lately, and where
+  // it shows them now: the union of their masks.
+  void UpdateBackground(const RgbFrame& frame, const ColorBody* bodies,
+                        size_t count) {
     if (background_.width != frame.width ||
         background_.height != frame.height) {
       background_ = frame;
     }
+    const PoseMask* masks[PoseEstimator::kMaxPeople];
+    size_t mask_count = 0;
+    float bx0 = std::numeric_limits<float>::max();
+    float by0 = std::numeric_limits<float>::max();
+    float bx1 = -std::numeric_limits<float>::max();
+    float by1 = -std::numeric_limits<float>::max();
+    for (size_t i = 0; i < count; ++i) {
+      const PoseMask* mask = bodies[i].mask;
+      if (!mask || !mask->valid()) {
+        continue;
+      }
+      masks[mask_count++] = mask;
+      float x0, y0, x1, y1;
+      mask->Bounds(x0, y0, x1, y1);
+      bx0 = std::min(bx0, x0);
+      by0 = std::min(by0, y0);
+      bx1 = std::max(bx1, x1);
+      by1 = std::max(by1, y1);
+    }
+    if (!mask_count) {
+      background_ = RgbFrame();
+      player_.clear();
+      return;
+    }
     player_.resize(size_t(frame.width) * frame.height);
-    float bx0, by0, bx1, by1;
-    mask.Bounds(bx0, by0, bx1, by1);
     const int x0 = std::clamp(int(bx0), 0, frame.width);
     const int x1 = std::clamp(int(bx1) + 1, 0, frame.width);
     const int y0 = std::clamp(int(by0), 0, frame.height);
@@ -1554,10 +1769,15 @@ class KinectCameraWebcam : public KinectCamera {
         continue;
       }
       for (int x = 0; x < frame.width; ++x) {
-        const float m = x >= x0 && x < x1 ? mask.At(float(x), float(y)) : 0.0f;
+        float m = 0.0f;
+        if (x >= x0 && x < x1) {
+          for (size_t i = 0; i < mask_count; ++i) {
+            m = std::max(m, masks[i]->At(float(x), float(y)));
+          }
+        }
         player[x] = m >= 0.5f;
-        // Clear of the player's edge, where the mask is unsure, and a part
-        // at a time, so a blurred limb the mask missed fades out.
+        // Clear of the players' edges, where the masks are unsure, and a
+        // part at a time, so a blurred limb a mask missed fades out.
         if (m < 0.25f) {
           for (int c = 0; c < 3; ++c) {
             uint8_t& r = room[x * 3 + c];
@@ -1606,46 +1826,10 @@ class KinectCameraWebcam : public KinectCamera {
   FrameCallback color_callback_;
   std::atomic<bool> running_ = false;
   std::thread thread_;
-  std::vector<OneEuroFilter> landmark_filters_ =
-      std::vector<OneEuroFilter>(L::kCount * 3, OneEuroFilter(1.5f, 5.0f));
-  // Smoother while still than the landmarks: the hips' distance from the
-  // webcam, found from how large the player looks, wavers by a centimeter or
-  // two.
-  std::vector<OneEuroFilter> position_filters_ =
-      std::vector<OneEuroFilter>(3, OneEuroFilter(0.4f, 4.0f));
-  // Left then right: thigh, shin and foot.
-  std::array<LegBone, 6> leg_bones_;
-  // The outline's scale, picture pixels per view pixel.
-  OneEuroFilter outline_scale_filter_ = OneEuroFilter(1.0f, 0.5f);
-  // The landmarks in the picture, for the outline: pixels, so a beta for
-  // speeds about 200 times the meters a second of landmark_filters_'.
-  std::vector<OneEuroFilter> image_filters_ =
-      std::vector<OneEuroFilter>(L::kCount * 2, OneEuroFilter(1.5f, 0.025f));
-  // PlaceBody's: how much larger the drawn body is than MediaPipe's, and
-  // whether it was measured from a picture showing all of them.
-  float mediapipe_scale_ = 0.0f;
-  bool scale_whole_body_ = false;
-  std::deque<std::pair<double, float>> scale_samples_;
-  size_t scale_sample_count_ = 0;
-  double scale_outliers_since_ = -1.0;
-  double scale_time_ = 0.0;
-  // UpdateBackground's.
+  // UpdateBackground's: the room as the webcam has seen it around the
+  // players lately, and where it shows them now.
   RgbFrame background_;
   std::vector<uint8_t> player_;
-  // Where the player stands at rest (UpdateRest).
-  bool have_rest_ = false;
-  bool settled_ = false;
-  double settle_start_ = 0.0;
-  std::deque<std::pair<double, float>> settle_;
-  // UpdateRest's: TorsoLean's while they stood still since they settled,
-  // and what StraightenPose takes out, easing toward their median.
-  std::deque<float> leans_;
-  size_t lean_count_ = 0;
-  float lean_ = 0.0f;
-  float lean_target_ = 0.0f;
-  double lean_time_ = 0.0;
-  float rest_[3] = {};
-  double last_seen_ = 0.0;
   // For the Kinect view.
   double view_time_ = 0.0;
   float view_fps_ = 0.0f;

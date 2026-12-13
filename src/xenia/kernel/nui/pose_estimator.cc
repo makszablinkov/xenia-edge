@@ -164,7 +164,8 @@ std::unique_ptr<PoseEstimator> PoseEstimator::Create(
   return estimator;
 }
 
-bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
+bool PoseEstimator::Detect(const Frame& frame, std::vector<Roi>& rois) {
+  rois.clear();
   // The frame letterboxed into the detector's square, values -1 to 1.
   const float scale =
       float(kDetectorSize) / std::max(frame.width, frame.height);
@@ -198,7 +199,6 @@ bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
     float score, x0, y0, x1, y1, kp[4];
   };
   std::vector<Candidate> candidates;
-  size_t best = 0;
   for (size_t i = 0; i < count; ++i) {
     const float score = Sigmoid(std::clamp(scores[i], -100.0f, 100.0f));
     if (score < kMinDetectionScore) {
@@ -211,55 +211,70 @@ bool PoseEstimator::Detect(const Frame& frame, Roi& roi) {
     const float cy = b[1] / kDetectorSize + ay;
     const float w = b[2] / kDetectorSize;
     const float h = b[3] / kDetectorSize;
-    Candidate c = {score,
-                   cx - w / 2,
-                   cy - h / 2,
-                   cx + w / 2,
-                   cy + h / 2,
-                   {b[4] / kDetectorSize + ax, b[5] / kDetectorSize + ay,
-                    b[6] / kDetectorSize + ax, b[7] / kDetectorSize + ay}};
-    if (candidates.empty() || score > candidates[best].score) {
-      best = candidates.size();
-    }
-    candidates.push_back(c);
+    candidates.push_back({score,
+                          cx - w / 2,
+                          cy - h / 2,
+                          cx + w / 2,
+                          cy + h / 2,
+                          {b[4] / kDetectorSize + ax, b[5] / kDetectorSize + ay,
+                           b[6] / kDetectorSize + ax, b[7] / kDetectorSize + ay}});
   }
   if (candidates.empty()) {
     return false;
   }
-  // Weighted NMS around the best: its keypoints averaged with those of the
-  // boxes overlapping it, by score.
-  const Candidate& top = candidates[best];
-  const float top_area = (top.x1 - top.x0) * (top.y1 - top.y0);
-  float kp[4] = {};
-  float total = 0.0f;
-  for (const Candidate& c : candidates) {
-    const float iw = std::min(c.x1, top.x1) - std::max(c.x0, top.x0);
-    const float ih = std::min(c.y1, top.y1) - std::max(c.y0, top.y0);
-    const float inter = std::max(iw, 0.0f) * std::max(ih, 0.0f);
-    const float uni = (c.x1 - c.x0) * (c.y1 - c.y0) + top_area - inter;
-    if (uni <= 0.0f || inter / uni <= kNmsOverlap) {
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) {
+              return a.score > b.score;
+            });
+  // Best first, each box's keypoints averaged with those of the boxes
+  // overlapping it, by score, then the rest of its cluster suppressed, so
+  // the next box found is the next person.
+  std::vector<bool> suppressed(candidates.size(), false);
+  for (size_t top_index = 0;
+       top_index < candidates.size() && rois.size() < size_t(kMaxPeople);
+       ++top_index) {
+    if (suppressed[top_index]) {
       continue;
     }
-    for (int k = 0; k < 4; ++k) {
-      kp[k] += c.kp[k] * c.score;
+    const Candidate& top = candidates[top_index];
+    const float top_area = (top.x1 - top.x0) * (top.y1 - top.y0);
+    float kp[4] = {};
+    float total = 0.0f;
+    for (size_t j = 0; j < candidates.size(); ++j) {
+      if (suppressed[j]) {
+        continue;
+      }
+      const Candidate& c = candidates[j];
+      const float iw = std::min(c.x1, top.x1) - std::max(c.x0, top.x0);
+      const float ih = std::min(c.y1, top.y1) - std::max(c.y0, top.y0);
+      const float inter = std::max(iw, 0.0f) * std::max(ih, 0.0f);
+      const float uni = (c.x1 - c.x0) * (c.y1 - c.y0) + top_area - inter;
+      if (uni <= 0.0f || inter / uni <= kNmsOverlap) {
+        continue;
+      }
+      for (int k = 0; k < 4; ++k) {
+        kp[k] += c.kp[k] * c.score;
+      }
+      total += c.score;
+      suppressed[j] = true;
     }
-    total += c.score;
+    suppressed[top_index] = true;
+    for (int k = 0; k < 4; ++k) {
+      kp[k] /= total;
+    }
+    // Back to frame pixels: the hip center, and a point above it whose
+    // distance is the body's size.
+    const float x0 = (kp[0] * kDetectorSize - pad_x) / scale;
+    const float y0 = (kp[1] * kDetectorSize - pad_y) / scale;
+    const float x1 = (kp[2] * kDetectorSize - pad_x) / scale;
+    const float y1 = (kp[3] * kDetectorSize - pad_y) / scale;
+    rois.push_back(Roi::FromPoints(x0, y0, x1, y1));
   }
-  for (int k = 0; k < 4; ++k) {
-    kp[k] /= total;
-  }
-  // Back to frame pixels: the hip center, and a point above it whose
-  // distance is the body's size.
-  const float x0 = (kp[0] * kDetectorSize - pad_x) / scale;
-  const float y0 = (kp[1] * kDetectorSize - pad_y) / scale;
-  const float x1 = (kp[2] * kDetectorSize - pad_x) / scale;
-  const float y1 = (kp[3] * kDetectorSize - pad_y) / scale;
-  roi = Roi::FromPoints(x0, y0, x1, y1);
-  return true;
+  return !rois.empty();
 }
 
 bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
-                              PoseLandmarks& pose, Roi& next) {
+                              PoseLandmarks& pose, Roi& next, PoseMask& mask) {
   input_.resize(kLandmarkSize * kLandmarkSize * 3);
   float* out = input_.data();
   for (int v = 0; v < kLandmarkSize; ++v) {
@@ -298,18 +313,18 @@ bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
   }
   // The mask, as logits over the square.
   constexpr size_t kMaskPixels = size_t(PoseMask::kSize) * PoseMask::kSize;
-  mask_.valid_ = segmentation.size() >= kMaskPixels;
-  if (mask_.valid_) {
-    mask_.values_.resize(kMaskPixels);
+  mask.valid_ = segmentation.size() >= kMaskPixels;
+  if (mask.valid_) {
+    mask.values_.resize(kMaskPixels);
     for (size_t i = 0; i < kMaskPixels; ++i) {
-      mask_.values_[i] = uint8_t(
+      mask.values_[i] = uint8_t(
           Sigmoid(std::clamp(segmentation[i], -20.0f, 20.0f)) * 255.0f + 0.5f);
     }
-    mask_.cx_ = roi.cx;
-    mask_.cy_ = roi.cy;
-    mask_.cos_ = std::cos(roi.rotation);
-    mask_.sin_ = std::sin(roi.rotation);
-    mask_.scale_ = roi.size / kLandmarkSize;
+    mask.cx_ = roi.cx;
+    mask.cy_ = roi.cy;
+    mask.cos_ = std::cos(roi.rotation);
+    mask.sin_ = std::sin(roi.rotation);
+    mask.scale_ = roi.size / kLandmarkSize;
   }
   // World landmarks come in the square's orientation: turned back to the
   // camera's.
@@ -328,26 +343,120 @@ bool PoseEstimator::Landmarks(const Frame& frame, const Roi& roi,
   return true;
 }
 
-bool PoseEstimator::Process(const uint8_t* rgb, int width, int height,
-                            size_t stride, PoseLandmarks& pose) {
+// The detector runs again every this many frames even while everyone's
+// tracked, to notice someone joining, and whenever a track is lost.
+constexpr uint64_t kDetectIntervalFrames = 15;
+// A track whose pose hasn't come out for this many frames is let go.
+constexpr uint64_t kTrackTimeoutFrames = 90;
+// How close a detection's center must be to a track's, as a fraction of the
+// bigger square, to be the same person.
+constexpr float kSamePerson = 0.7f;
+
+bool PoseEstimator::SamePerson(const Roi& a, const Roi& b) {
+  return std::hypot(a.cx - b.cx, a.cy - b.cy) <
+         kSamePerson * std::max(a.size, b.size);
+}
+
+size_t PoseEstimator::Process(const uint8_t* rgb, int width, int height,
+                              size_t stride, PosePerson* people,
+                              size_t max_people) {
   const Frame frame = {rgb, width, height, stride};
-  mask_.valid_ = false;
-  Roi next;
-  // Following the person from the last frame.
-  if (tracking_) {
-    if (Landmarks(frame, roi_, pose, next)) {
-      roi_ = next;
-      return true;
+  ++frame_count_;
+  const size_t slots = std::min(max_people, size_t(kMaxPeople));
+  size_t found = 0;
+  bool need_detect = false;
+  // Following each track.
+  for (size_t i = 0; i < slots; ++i) {
+    Track& track = tracks_[i];
+    if (!track.active) {
+      continue;
     }
-    tracking_ = false;
+    if (frame_count_ - track.last_frame > kTrackTimeoutFrames) {
+      track.active = false;
+      track.tracking = false;
+      continue;
+    }
+    if (!track.tracking) {
+      need_detect = true;
+      continue;
+    }
+    Roi next;
+    if (Landmarks(frame, track.roi, track.pose, next, track.mask)) {
+      track.roi = next;
+      track.last_frame = frame_count_;
+      people[found++] = {&track.pose, &track.mask, int(i), track.id};
+    } else {
+      track.tracking = false;
+      need_detect = true;
+    }
   }
-  // Else finding them.
-  if (!Detect(frame, roi_) || !Landmarks(frame, roi_, pose, next)) {
-    return false;
+  // Finding people: while a track is lost, and now and then to notice
+  // someone joining.
+  if ((need_detect || !last_detect_frame_ ||
+       frame_count_ - last_detect_frame_ >= kDetectIntervalFrames) &&
+      found < max_people) {
+    last_detect_frame_ = frame_count_;
+    std::vector<Roi> rois;
+    if (Detect(frame, rois)) {
+      for (const Roi& roi : rois) {
+        if (found >= max_people) {
+          break;
+        }
+        // Already being followed?
+        bool tracked = false;
+        for (size_t i = 0; i < slots; ++i) {
+          const Track& track = tracks_[i];
+          if (track.active && track.tracking && SamePerson(track.roi, roi)) {
+            tracked = true;
+            break;
+          }
+        }
+        if (tracked) {
+          continue;
+        }
+        // A lost track it may be, keeping its id, else a free slot.
+        int slot = -1;
+        float nearest = 0.0f;
+        for (size_t i = 0; i < slots; ++i) {
+          const Track& track = tracks_[i];
+          if (!track.active || track.tracking || !SamePerson(track.roi, roi)) {
+            continue;
+          }
+          const float distance =
+              std::hypot(track.roi.cx - roi.cx, track.roi.cy - roi.cy);
+          if (slot < 0 || distance < nearest) {
+            slot = int(i);
+            nearest = distance;
+          }
+        }
+        if (slot < 0) {
+          for (size_t i = 0; i < slots; ++i) {
+            if (!tracks_[i].active) {
+              slot = int(i);
+              break;
+            }
+          }
+        }
+        if (slot < 0) {
+          break;
+        }
+        Track& track = tracks_[slot];
+        if (!track.active) {
+          ++track.id;
+        }
+        track.active = true;
+        track.tracking = true;
+        track.roi = roi;
+        track.last_frame = frame_count_;
+        Roi next;
+        if (Landmarks(frame, track.roi, track.pose, next, track.mask)) {
+          track.roi = next;
+          people[found++] = {&track.pose, &track.mask, slot, track.id};
+        }
+      }
+    }
   }
-  roi_ = next;
-  tracking_ = true;
-  return true;
+  return found;
 }
 
 }  // namespace nui
