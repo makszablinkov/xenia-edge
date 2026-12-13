@@ -211,21 +211,21 @@ bool PoseEstimator::Detect(const Frame& frame, std::vector<Roi>& rois) {
     const float cy = b[1] / kDetectorSize + ay;
     const float w = b[2] / kDetectorSize;
     const float h = b[3] / kDetectorSize;
-    candidates.push_back({score,
-                          cx - w / 2,
-                          cy - h / 2,
-                          cx + w / 2,
-                          cy + h / 2,
-                          {b[4] / kDetectorSize + ax, b[5] / kDetectorSize + ay,
-                           b[6] / kDetectorSize + ax, b[7] / kDetectorSize + ay}});
+    candidates.push_back(
+        {score,
+         cx - w / 2,
+         cy - h / 2,
+         cx + w / 2,
+         cy + h / 2,
+         {b[4] / kDetectorSize + ax, b[5] / kDetectorSize + ay,
+          b[6] / kDetectorSize + ax, b[7] / kDetectorSize + ay}});
   }
   if (candidates.empty()) {
     return false;
   }
-  std::sort(candidates.begin(), candidates.end(),
-            [](const Candidate& a, const Candidate& b) {
-              return a.score > b.score;
-            });
+  std::sort(
+      candidates.begin(), candidates.end(),
+      [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
   // Best first, each box's keypoints averaged with those of the boxes
   // overlapping it, by score, then the rest of its cluster suppressed, so
   // the next box found is the next person.

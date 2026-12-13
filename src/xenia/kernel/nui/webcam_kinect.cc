@@ -808,8 +808,8 @@ class KinectCameraWebcam : public KinectCamera {
           ResetPlayer(player);
           player.track_id = detected.id;
         }
-        player.placed = PlaceBody(player, *detected.pose, frame.width,
-                                  frame.height, time);
+        player.placed =
+            PlaceBody(player, *detected.pose, frame.width, frame.height, time);
         player.outlined = false;
         if (player.placed) {
           if (cvars::kinect_webcam_outline && detected.mask &&
@@ -835,23 +835,20 @@ class KinectCameraWebcam : public KinectCamera {
       found += person_count != 0;
       if (placed_count) {
         // The hands' heights the title is shown, to time its skeletons by.
-        LogKinectTiming(
-            "hand_left",
-            placed[0].player->body[BodyJoint::kHandLeft].y);
-        LogKinectTiming(
-            "hand_right",
-            placed[0].player->body[BodyJoint::kHandRight].y);
+        LogKinectTiming("hand_left",
+                        placed[0].player->body[BodyJoint::kHandLeft].y);
+        LogKinectTiming("hand_right",
+                        placed[0].player->body[BodyJoint::kHandRight].y);
       }
       Body bodies[PoseEstimator::kMaxPeople];
       for (size_t i = 0; i < placed_count; ++i) {
         bodies[i] = placed[i].player->body;
       }
-      renderer_.Render(
-          bodies, placed_count, float(cvars::kinect_webcam_player_height),
-          raw.data(),
-          placed_count && placed[0].player->outlined
-              ? &placed[0].player->outline
-              : nullptr);
+      renderer_.Render(bodies, placed_count,
+                       float(cvars::kinect_webcam_player_height), raw.data(),
+                       placed_count && placed[0].player->outlined
+                           ? &placed[0].player->outline
+                           : nullptr);
       if (cvars::kinect_mirror) {
         for (int y = 0; y < kHeight; ++y) {
           std::reverse(raw.begin() + y * kWidth,
@@ -874,8 +871,7 @@ class KinectCameraWebcam : public KinectCamera {
       }
       ++frames;
       if (KinectView::Get().shown()) {
-        PublishView(frame,
-                    placed_count ? placed[0].person->pose : nullptr,
+        PublishView(frame, placed_count ? placed[0].person->pose : nullptr,
                     placed_count ? &placed[0].player->placement : nullptr,
                     placed_count ? placed[0].player : nullptr, time,
                     std::chrono::duration<double>(clock::now() - now).count());
@@ -1160,7 +1156,8 @@ class KinectCameraWebcam : public KinectCamera {
     // losing track of them, unless only such keep coming for
     // kScaleRestartSeconds, when it's found afresh.
     if (take_scale && player.scale_sample_count > kScaleSnapSamples &&
-        std::abs(measured_scale / player.mediapipe_scale - 1.0f) > kScaleOutlier) {
+        std::abs(measured_scale / player.mediapipe_scale - 1.0f) >
+            kScaleOutlier) {
       take_scale = false;
       if (player.scale_outliers_since < 0.0) {
         player.scale_outliers_since = time;
@@ -1193,8 +1190,9 @@ class KinectCameraWebcam : public KinectCamera {
       } else {
         player.mediapipe_scale +=
             (median - player.mediapipe_scale) *
-            (1.0f - std::exp(-float(std::clamp(time - player.scale_time, 0.0, 1.0)) /
-                             kScaleFollowSeconds));
+            (1.0f -
+             std::exp(-float(std::clamp(time - player.scale_time, 0.0, 1.0)) /
+                      kScaleFollowSeconds));
       }
     } else if (player.mediapipe_scale <= 0.0f) {
       player.mediapipe_scale = measured_scale;
@@ -1413,9 +1411,10 @@ class KinectCameraWebcam : public KinectCamera {
   // Turns the pose about the webcam's x axis to take out the lean the player
   // settled with (kLeanFollowSeconds).
   void StraightenPose(Player& player, PoseLandmarks& pose, double time) {
-    player.lean += (player.lean_target - player.lean) *
-             (1.0f - std::exp(-float(std::clamp(time - player.lean_time, 0.0, 1.0)) /
-                              kLeanFollowSeconds));
+    player.lean +=
+        (player.lean_target - player.lean) *
+        (1.0f - std::exp(-float(std::clamp(time - player.lean_time, 0.0, 1.0)) /
+                         kLeanFollowSeconds));
     player.lean_time = time;
     const float c = std::cos(player.lean);
     const float s = std::sin(player.lean);
@@ -1456,8 +1455,9 @@ class KinectCameraWebcam : public KinectCamera {
       std::memcpy(player.rest, t, sizeof(player.rest));
       player.rest[1] = lift;
     } else {
-      player.rest[1] += (lift - player.rest[1]) *
-                  (1.0f - std::exp(-float(since_seen) / kHeightFollowSeconds));
+      player.rest[1] +=
+          (lift - player.rest[1]) *
+          (1.0f - std::exp(-float(since_seen) / kHeightFollowSeconds));
     }
     player.settle.push_back({time, t[2]});
     while (player.settle.front().first < time - kSettleSeconds) {
@@ -1468,8 +1468,8 @@ class KinectCameraWebcam : public KinectCamera {
       low = std::min(low, z);
       high = std::max(high, z);
     }
-    const bool still =
-        time - player.settle_start >= kSettleSeconds && high - low <= kSettleRange;
+    const bool still = time - player.settle_start >= kSettleSeconds &&
+                       high - low <= kSettleRange;
     auto median = [](std::vector<float>& values) {
       std::nth_element(values.begin(), values.begin() + values.size() / 2,
                        values.end());
@@ -1509,7 +1509,8 @@ class KinectCameraWebcam : public KinectCamera {
     player.rest[2] = median(distances);
     player.settled = true;
     if (cvars::log_kinect) {
-      XELOGI("Kinect: the webcam player settled {:.2f} m from it", player.rest[2]);
+      XELOGI("Kinect: the webcam player settled {:.2f} m from it",
+             player.rest[2]);
     }
   }
 
@@ -1526,7 +1527,8 @@ class KinectCameraWebcam : public KinectCamera {
     float image[L::kCount][2];
     for (int i = 0; i < L::kCount; ++i) {
       for (int k = 0; k < 2; ++k) {
-        image[i][k] = player.image_filters[i * 2 + k].Filter(pose.image[i][k], time);
+        image[i][k] =
+            player.image_filters[i * 2 + k].Filter(pose.image[i][k], time);
       }
     }
     auto& joints = outline.joints;
@@ -1597,9 +1599,9 @@ class KinectCameraWebcam : public KinectCamera {
 
   ViewTransform ViewTransformFor(const ColorBody* body,
                                  const RgbFrame& frame) const {
-    const float focal =
-        body && body->body ? body->placement->webcam_focal
-                           : WebcamFocal(frame.width, frame.height);
+    const float focal = body && body->body
+                            ? body->placement->webcam_focal
+                            : WebcamFocal(frame.width, frame.height);
     ViewTransform v;
     v.pv_x = BodyRenderer::kCenterX;
     v.pv_y = BodyRenderer::kCenterY;
@@ -1608,10 +1610,10 @@ class KinectCameraWebcam : public KinectCamera {
     v.scale = BodyRenderer::kFocalLength / focal;
     if (body && body->body) {
       const Vec3 hip = renderer_.ToCamera(body->placement->anchor);
-      v.pv_x = BodyRenderer::kCenterX +
-               BodyRenderer::kFocalLength * hip.x / hip.z;
-      v.pv_y = BodyRenderer::kCenterY -
-               BodyRenderer::kFocalLength * hip.y / hip.z;
+      v.pv_x =
+          BodyRenderer::kCenterX + BodyRenderer::kFocalLength * hip.x / hip.z;
+      v.pv_y =
+          BodyRenderer::kCenterY - BodyRenderer::kFocalLength * hip.y / hip.z;
       const float* t = body->placement->t;
       v.pw_x = frame.width * 0.5f + focal * t[0] / t[2];
       v.pw_y = frame.height * 0.5f - focal * t[1] / t[2];
@@ -1699,10 +1701,10 @@ class KinectCameraWebcam : public KinectCamera {
           int best = 0;
           float best_score = -1.0f;
           for (size_t i = 0; i < count; ++i) {
-            const float cx = (x - views[i].pv_x) / views[i].scale +
-                             views[i].pw_x;
-            const float cy = (y - views[i].pv_y) / views[i].scale +
-                             views[i].pw_y;
+            const float cx =
+                (x - views[i].pv_x) / views[i].scale + views[i].pw_x;
+            const float cy =
+                (y - views[i].pv_y) / views[i].scale + views[i].pw_y;
             const float score =
                 bodies[i].mask ? bodies[i].mask->At(cx, cy) : 0.0f;
             if (score > best_score) {
